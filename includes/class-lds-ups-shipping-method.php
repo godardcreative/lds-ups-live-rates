@@ -7,7 +7,8 @@
  *
  * Rate ids look like "lds_ups:<instance>:<service code>", e.g.
  * "lds_ups:12:03" for Ground, so anything reading WooCommerce rates (Club
- * Connection's batch orders included) can match on the service code.
+ * Connection's batch orders included) can match on the service code. The
+ * bottle promo is "lds_ups:<instance>:promo".
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -97,7 +98,137 @@ class LDS_UPS_Shipping_Method extends WC_Shipping_Method {
 			],
 			'fallback'       => [ 'title' => __( 'Fallback rate', 'lds-ups-live-rates' ), 'type' => 'price', 'default' => '', 'description' => __( 'Charged when UPS does not answer. Blank shows no UPS option at all in that case.', 'lds-ups-live-rates' ) ],
 			'handling'       => [ 'title' => __( 'Handling charge', 'lds-ups-live-rates' ), 'type' => 'price', 'default' => '', 'description' => __( 'A fixed amount added to every UPS rate in this zone, once per order. Not added to the fallback rate, which is already the full price.', 'lds-ups-live-rates' ) ],
+
+			'promo_heading'  => [ 'title' => __( 'Bottle promo', 'lds-ups-live-rates' ), 'type' => 'title', 'description' => __( 'A set shipping price by bottle count, offered next to the UPS rates. The customer can still choose a UPS service.', 'lds-ups-live-rates' ) ],
+			'promo_enabled'  => [ 'title' => __( 'Offer the promo', 'lds-ups-live-rates' ), 'label' => __( 'Show the bottle promo at checkout', 'lds-ups-live-rates' ), 'type' => 'checkbox', 'default' => 'no' ],
+			'promo_label'    => [ 'title' => __( 'Promo label', 'lds-ups-live-rates' ), 'type' => 'text', 'default' => __( 'Shipping Promo', 'lds-ups-live-rates' ), 'description' => __( 'What the customer sees at checkout.', 'lds-ups-live-rates' ) ],
+			'promo_tiers'    => [
+				'title'       => __( 'Promo tiers', 'lds-ups-live-rates' ),
+				'type'        => 'textarea',
+				'default'     => "6 = 15\n12 = 0",
+				'css'         => 'width:12em;height:6em;',
+				'description' => __( 'One line per tier: bottles = price. "6 = 15" charges $15 from 6 bottles, "12 = 0" ships free from 12. Below the smallest tier, no promo shows.', 'lds-ups-live-rates' ),
+			],
+			'promo_categories' => [
+				'title'       => __( 'Counts toward the promo', 'lds-ups-live-rates' ),
+				'type'        => 'multiselect',
+				'class'       => 'wc-enhanced-select',
+				'default'     => [],
+				'options'     => self::category_options(),
+				'description' => __( 'Only products in these categories, or their subcategories, count as bottles, for example Wines. Leave blank to count every item that ships. The promo price covers the whole order.', 'lds-ups-live-rates' ),
+			],
 		];
+	}
+
+	/** Product categories as [ term id => name ], for the promo setting. */
+	private static function category_options() {
+		if ( ! function_exists( 'get_terms' ) ) {
+			return [];
+		}
+		$terms = get_terms( [ 'taxonomy' => 'product_cat', 'hide_empty' => false ] );
+		if ( is_wp_error( $terms ) || ! is_array( $terms ) ) {
+			return [];
+		}
+		$options = [];
+		foreach ( $terms as $term ) {
+			$options[ (string) $term->term_id ] = $term->name;
+		}
+		return $options;
+	}
+
+	/**
+	 * Promo tiers from the setting, as [ min bottles => price ], smallest
+	 * first. Lines that don't read as "number = price" are skipped.
+	 *
+	 * @param string $text Setting text.
+	 * @return array
+	 */
+	public static function parse_tiers( $text ) {
+		$tiers = [];
+		foreach ( preg_split( '/[\r\n,;]+/', (string) $text ) as $line ) {
+			if ( preg_match( '/^\s*(\d+)\s*\+?\s*(?:=|:|->|bottles?\s*=?)?\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*$/i', $line, $m ) && (int) $m[1] > 0 ) {
+				$tiers[ (int) $m[1] ] = (float) $m[2];
+			}
+		}
+		ksort( $tiers );
+		return $tiers;
+	}
+
+	/**
+	 * The promo price for a bottle count, or null below the smallest tier.
+	 *
+	 * @param array $tiers   [ min bottles => price ].
+	 * @param int   $bottles Bottles in the cart.
+	 * @return float|null
+	 */
+	public static function promo_price( array $tiers, $bottles ) {
+		$price = null;
+		foreach ( $tiers as $min => $cost ) {
+			if ( (int) $bottles >= (int) $min ) {
+				$price = (float) $cost;
+			}
+		}
+		return $price;
+	}
+
+	/**
+	 * Bottles in the package: shippable items counted by quantity, only in
+	 * the chosen categories (and their subcategories) when any are chosen. A
+	 * variation counts by its parent product's categories.
+	 */
+	private function package_bottles( array $package ) {
+		$cats = array_filter( array_map( 'absint', (array) $this->get_option( 'promo_categories', [] ) ) );
+		// A chosen category includes its subcategories: "Wines" counts
+		// "Current Releases" and "Library" too.
+		foreach ( $cats as $cat ) {
+			$children = function_exists( 'get_term_children' ) ? get_term_children( $cat, 'product_cat' ) : [];
+			if ( is_array( $children ) ) {
+				$cats = array_merge( $cats, array_map( 'absint', $children ) );
+			}
+		}
+		$cats  = array_unique( $cats );
+		$count = 0;
+		foreach ( $package['contents'] as $item ) {
+			if ( empty( $item['data'] ) || ! $item['data']->needs_shipping() ) {
+				continue;
+			}
+			if ( $cats ) {
+				$product_id = ! empty( $item['product_id'] ) ? (int) $item['product_id'] : (int) ( method_exists( $item['data'], 'get_parent_id' ) && $item['data']->get_parent_id() ? $item['data']->get_parent_id() : ( method_exists( $item['data'], 'get_id' ) ? $item['data']->get_id() : 0 ) );
+				if ( ! $product_id || ! has_term( $cats, 'product_cat', $product_id ) ) {
+					continue;
+				}
+			}
+			$count += (int) $item['quantity'];
+		}
+		return $count;
+	}
+
+	/**
+	 * Adds the bottle promo when it applies. It does not depend on UPS, so
+	 * it shows even when UPS does not answer or has no credentials.
+	 *
+	 * Rate id "lds_ups:<instance>:promo", so anything matching
+	 * "lds_ups:<instance>" (Club Connection's per-club shipping filter)
+	 * treats it as part of this zone's UPS method.
+	 *
+	 * @return bool Whether a promo rate was added.
+	 */
+	private function add_promo_rate( array $package ) {
+		if ( 'yes' !== $this->get_option( 'promo_enabled' ) ) {
+			return false;
+		}
+		$price = self::promo_price( self::parse_tiers( $this->get_option( 'promo_tiers' ) ), $this->package_bottles( $package ) );
+		if ( null === $price ) {
+			return false;
+		}
+		$label = trim( (string) $this->get_option( 'promo_label' ) );
+		$this->add_rate( [
+			'id'      => $this->get_rate_id( 'promo' ),
+			'label'   => '' !== $label ? $label : __( 'Shipping Promo', 'lds-ups-live-rates' ),
+			'cost'    => round( $price, 2 ),
+			'package' => $package,
+		] );
+		return true;
 	}
 
 	/**
@@ -176,6 +307,9 @@ class LDS_UPS_Shipping_Method extends WC_Shipping_Method {
 		if ( 'US' !== $dest['country'] || '' === trim( $dest['postcode'] ) ) {
 			return;
 		}
+
+		// First, so it is listed above the UPS services.
+		$this->add_promo_rate( $package );
 
 		$api = $this->api();
 		if ( ! $api->has_credentials() ) {

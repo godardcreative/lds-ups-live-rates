@@ -35,6 +35,9 @@ function get_bloginfo() { return 'Test Winery'; }
 function __( $s ) { return $s; }
 function absint( $n ) { return abs( (int) $n ); }
 function add_action() {} function add_filter() {}
+function get_terms( $a ) { return [ (object) [ 'term_id' => 21, 'name' => 'Wines' ], (object) [ 'term_id' => 30, 'name' => 'Merchandise' ] ]; }
+function get_term_children( $id, $tax ) { return 21 === (int) $id ? [ 46, 45 ] : []; }
+function has_term( $terms, $tax, $post ) { $map = [ 101 => [ 21 ], 102 => [ 30 ], 103 => [ 46 ] ]; return (bool) array_intersect( (array) $terms, $map[ $post ] ?? [] ); }
 function wp_unslash( $v ) { return stripslashes( $v ); } function wp_parse_url( $u, $c = -1 ) { return parse_url( $u, $c ); } function plugin_basename( $f ) { return 'lds-ups-live-rates/lds-ups-live-rates.php'; }
 function WC() { return (object) [ 'countries' => new class { function get_base_address() { return '1 Vine St'; } function get_base_city() { return 'Healdsburg'; } function get_base_state() { return 'CA'; } function get_base_postcode() { return '95448'; } function get_base_country() { return 'US'; } } ]; }
 
@@ -125,6 +128,51 @@ ok( 61.20 === $m->rates['lds_ups:12:01']['cost'], 'negative handling ignored' );
 $GLOBALS['RATE_FAIL'] = true; $pkg4 = $pkg; $pkg4['destination']['postcode'] = '95476';
 $m = method( [ 'handling' => '20', 'fallback' => '35' ] ); $m->calculate_shipping( $pkg4 ); $GLOBALS['RATE_FAIL'] = false;
 ok( '35' === $m->rates['lds_ups:12:fallback']['cost'], 'handling not added to the fallback rate' );
+
+// 7c. Bottle promo: $15 from 6 bottles, free from 12, next to the UPS rates.
+// Bannister, 2026-12-19: its old Octolize "Shipping Promo" (same tiers) went
+// away with Octolize.
+ok( [ 6 => 15.0, 12 => 0.0 ] === LDS_UPS_Shipping_Method::parse_tiers( "6 = 15\n12 = 0" ), 'tiers parsed' );
+ok( [ 6 => 15.0, 12 => 0.0 ] === LDS_UPS_Shipping_Method::parse_tiers( "12: 0\r\n 6+ = $15.00 \njunk\n0 = 5" ), 'tiers sorted, $ and + allowed, junk and 0 skipped' );
+$tiers = LDS_UPS_Shipping_Method::parse_tiers( "6 = 15\n12 = 0" );
+ok( null === LDS_UPS_Shipping_Method::promo_price( $tiers, 5 ) && 15.0 === LDS_UPS_Shipping_Method::promo_price( $tiers, 6 ) && 15.0 === LDS_UPS_Shipping_Method::promo_price( $tiers, 11 ) && 0.0 === LDS_UPS_Shipping_Method::promo_price( $tiers, 12 ) && 0.0 === LDS_UPS_Shipping_Method::promo_price( $tiers, 30 ), '5 none, 6 and 11 $15, 12 and 30 free' );
+$promo = [ 'promo_enabled' => 'yes' ];
+$m = method( $promo ); $m->calculate_shipping( $pkg ); // 6 bottles
+ok( 'lds_ups:12:promo' === array_keys( $m->rates )[0] && 15.0 === $m->rates['lds_ups:12:promo']['cost'] && 'Shipping Promo' === $m->rates['lds_ups:12:promo']['label'], '6 bottles: Shipping Promo $15, listed first' );
+ok( 4 === count( $m->rates ), 'UPS services still offered next to the promo' );
+$p12 = $pkg; $p12['contents'][0]['quantity'] = 12;
+$m = method( $promo + [ 'promo_label' => 'Case shipping' ] ); $m->calculate_shipping( $p12 );
+ok( 0.0 === $m->rates['lds_ups:12:promo']['cost'] && 'Case shipping' === $m->rates['lds_ups:12:promo']['label'], '12 bottles: free, own label' );
+$p3 = $pkg; $p3['contents'][0]['quantity'] = 3;
+$m = method( $promo ); $m->calculate_shipping( $p3 );
+ok( ! isset( $m->rates['lds_ups:12:promo'] ), '3 bottles: no promo' );
+$m = method(); $m->calculate_shipping( $pkg );
+ok( ! isset( $m->rates['lds_ups:12:promo'] ), 'promo off by default' );
+$m = method( $promo + [ 'client_id' => '' ] ); $m->calculate_shipping( $pkg );
+ok( [ 'lds_ups:12:promo' ] === array_keys( $m->rates ), 'promo still offered when UPS has no credentials' );
+$GLOBALS['RATE_FAIL'] = true; $p5 = $pkg; $p5['destination']['postcode'] = '97201';
+$m = method( $promo + [ 'fallback' => '25' ] ); $m->calculate_shipping( $p5 ); $GLOBALS['RATE_FAIL'] = false;
+ok( isset( $m->rates['lds_ups:12:promo'] ) && isset( $m->rates['lds_ups:12:fallback'] ), 'UPS down: promo and fallback both offered' );
+class NS { function get_weight() { return 0; } function needs_shipping() { return false; } }
+$pv = $pkg; $pv['contents'][] = [ 'data' => new NS(), 'quantity' => 6 ]; $pv['contents'][0]['quantity'] = 5;
+$m = method( $promo ); $m->calculate_shipping( $pv );
+ok( ! isset( $m->rates['lds_ups:12:promo'] ), 'items that do not ship (gift cards, tastings) do not count as bottles' );
+
+// 7d. Promo by category: only Wines count toward the bottle tiers.
+$wine = [ 'data' => new P( 1.5 ), 'quantity' => 4, 'product_id' => 101 ];
+$shirt = [ 'data' => new P( 0.5 ), 'quantity' => 3, 'product_id' => 102 ];
+$pc = $pkg; $pc['contents'] = [ $wine, $shirt ]; // 7 items, 4 wine
+$m = method( $promo + [ 'promo_categories' => [ '21' ] ] ); $m->calculate_shipping( $pc );
+ok( ! isset( $m->rates['lds_ups:12:promo'] ), '4 wines + 3 shirts with Wines chosen: no promo' );
+$m = method( $promo ); $m->calculate_shipping( $pc );
+ok( isset( $m->rates['lds_ups:12:promo'] ), 'no category chosen: all 7 items count, promo shows' );
+$pc['contents'][0]['quantity'] = 6;
+$m = method( $promo + [ 'promo_categories' => [ '21' ] ] ); $m->calculate_shipping( $pc );
+ok( 15.0 === ( $m->rates['lds_ups:12:promo']['cost'] ?? null ), '6 wines + shirts with Wines chosen: $15 for the whole order' );
+$pc['contents'] = [ [ 'data' => new P( 1.5 ), 'quantity' => 6, 'product_id' => 103 ], $shirt ];
+$m = method( $promo + [ 'promo_categories' => [ '21' ] ] ); $m->calculate_shipping( $pc );
+ok( 15.0 === ( $m->rates['lds_ups:12:promo']['cost'] ?? null ), 'a wine only in a subcategory of Wines (Current Releases) counts' );
+ok( [ '21' => 'Wines', '30' => 'Merchandise' ] === method()->instance_form_fields['promo_categories']['options'], 'category list offered in settings' );
 
 // 8. Secret never logged.
 ok( ! preg_grep( '/sec/', $GLOBALS['LOG'] ), 'client secret never in log' );
